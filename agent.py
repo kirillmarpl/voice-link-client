@@ -19,11 +19,16 @@ os.umask(0o077)
 SCOPE = "chatgpt.tokens.use.direct"
 LIMIT = "Сейчас нет доступа к лимиту подписки. Попробуй позже."
 ERROR = "Не получилось получить ответ. Попробуй ещё раз."
+HTTP = requests.Session()
+NAME = os.environ.get("VOICE_NAME", "").strip()
 PROMPT = (
-    "Ты голосовой помощник. Отвечай по-русски кратко, естественно, "
+    "Ты голосовой помощник. На простые вопросы отвечай одной короткой фразой. "
+    "Когда просят подробности, объясняй развёрнуто. Говори по-русски естественно, "
     "без разметки и ссылок, до 450 знаков. У тебя нет доступа к устройствам, "
     "общей истории ChatGPT и внешним действиям. Не выдумывай выполненные действия."
 )
+if NAME:
+    PROMPT += f" Тебя зовут {NAME}. Не представляйся в каждой реплике."
 
 
 def authorization():
@@ -56,14 +61,15 @@ def generate(messages):
     if not model:
         raise PermissionError
     deadline = time.monotonic() + 23
-    with requests.post(API + "/responses", headers=headers, json={
+    with HTTP.post(API + "/responses", headers=headers, json={
         "model": model, "input": messages, "instructions": PROMPT,
         "stream": True, "store": False,
     }, stream=True, allow_redirects=False, timeout=(3, 12)) as r:
         if r.status_code in (401, 403, 429):
             raise PermissionError
         r.raise_for_status()
-        for line in r.iter_lines(chunk_size=256):
+        lines = r.iter_lines(chunk_size=128)
+        for line in lines:
             if time.monotonic() > deadline:
                 raise TimeoutError
             if not line.startswith(b"data: "):
@@ -77,6 +83,13 @@ def generate(messages):
                     for part in item["content"] if part["type"] == "output_text"
                 ).strip()
                 if text:
+                    # После завершения дочитываем поток для повторного использования соединения.
+                    try:
+                        for _ in lines:
+                            if time.monotonic() > deadline:
+                                break
+                    except requests.RequestException:
+                        pass
                     return text[:950]
                 break
             if kind in ("response.failed", "response.incomplete", "error"):
